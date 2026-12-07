@@ -10,7 +10,18 @@
 
     <div class="m-2">
         <h1 class="m-4 text-xl">Queue</h1>
-        {% if client_song_downloads|length == 0 %}
+        {% if status %}
+        <div class="alert alert-info shadow-lg my-2">
+            <span>{{ status|e }}</span>
+        </div>
+        {% endif %}
+        {% for error in errors %}
+        <div class="alert alert-error shadow-lg my-2">
+            <span>{{ error|e }}</span>
+        </div>
+        {% endfor %}
+        {% if client_song_downloads|length == 0 and (status or errors) %}
+        {% elif client_song_downloads|length == 0 %}
         <div class="alert alert-error shadow-lg">
             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
                 class="stroke-current flex-shrink-0 w-6 h-6">
