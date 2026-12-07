@@ -1,72 +1,74 @@
 <div id="search-list" data-signals="{'song_url': {}}">
-    <script>
-        function download(client_id, song) {
-            console.log("Downloading song:", song);
-
-            params = {
-                client_id: client_id,
-                url: song
-            };
-            const queryString = new URLSearchParams(params).toString();
-            fetch(`/api/download/url?${queryString}`, {
-                method: 'POST'
-            }).then(response => {
-                if (response.ok) {
-                    console.log("Download started");
-                } else {
-                    console.error("Failed to start download");
-                }
-            }).catch(error => {
-                console.error("Error:", error);
-            });
-        }
-    </script>
-    {% for song in songs %}
-    <div key="{{loop.index0}}" class="card md:card-side card-bordered m-2 shadow-lg card-compact bg-base-100">
-        <figure class="aspect-square md:max-h-fit">
-            <img src="{{ song.cover_url }}" class="object-contain aspect-square md:max-h-44" />
-        </figure>
-        <div class="card-body">
-            <h2 class="card-title">
-                {{ song.name }}
-                {% if song.explicit %}
-                <div class="badge mx-0.5 badge-error">
-                    Explicit
-                </div>
-                {% endif %}
-            </h2>
-            <h3>
-                {% for artist in song.artists %}
-                {% if not loop.first %}
-                &#8226;
-                {% endif %}
-                {{ artist }}
-                {% endfor %}
-            </h3>
-            <h3>
-                {{ song.album_name }}
-            </h3>
-            <div class="card-actions absolute bottom-0 right-0 m-2">
-                <a class="btn btn-ghost btn-square" href="{{ song.url }}" target="_blank">
-                    <!-- Spotify -->
-                    <iconify-icon icon="clarity:link-line" style="font-size: 24px"></iconify-icon>
-                </a>
-
-                {% if false %}
-                <button class="btn btn-primary btn-square">
-                    <!-- in queue -->
-                    <iconify-icon icon="clarity:check-line" style="font-size: 24px"></iconify-icon>
-                </button>
+    <div class="m-4 pt-2 flex flex-wrap gap-2">
+        {% for key, heading, badge, action in groups %}
+        {% if results[key] %}
+        <a class="btn btn-sm" href="#results-{{ key }}">
+            {{ heading }}
+            <span class="badge badge-neutral">{{ results[key]|length }}</span>
+        </a>
+        {% endif %}
+        {% endfor %}
+    </div>
+    {% for key, heading, badge, action in groups %}
+    {% if results[key] %}
+    <div id="results-{{ key }}" class="m-2">
+        <h1 class="m-4 text-xl">
+            {{ heading }}
+            <span class="badge badge-neutral mx-1">{{ results[key]|length }}</span>
+        </h1>
+        {% for result in results[key] %}
+        <div key="{{ key }}-{{ loop.index0 }}"
+            class="card md:card-side card-bordered m-2 shadow-lg card-compact bg-base-100">
+            <figure class="aspect-square md:max-h-fit">
+                {% if result.cover_url %}
+                <img src="{{ result.cover_url|e }}"
+                    class="object-contain aspect-square md:max-h-44 {% if key == 'artists' %}rounded-full p-2{% endif %}" />
                 {% else %}
-                <button id="download-{{song.url}}" class="btn btn-primary btn-square"
-                    data-on-click="$song_url = '{{song.url}}'; @post('/client/download/'); ">
-                    {# download($client_id, '{{song.url}}') #}
-                    <!-- download -->
-                    <iconify-icon icon="clarity:floppy-line" style="font-size: 24px"></iconify-icon>
-                </button>
+                <div class="aspect-square md:max-h-44 w-44 bg-base-200"></div>
                 {% endif %}
+            </figure>
+            <div class="card-body">
+                <h2 class="card-title">
+                    {{ result.name|e }}
+                    <div class="badge mx-0.5 {% if key == 'songs' %}badge-ghost{% else %}badge-primary{% endif %}">
+                        {{ badge }}
+                    </div>
+                    {% if result.explicit %}
+                    <div class="badge mx-0.5 badge-error">
+                        Explicit
+                    </div>
+                    {% endif %}
+                </h2>
+                {% if result.subtitle %}
+                <h3>
+                    {{ result.subtitle|e }}
+                </h3>
+                {% endif %}
+                {% if result.detail %}
+                <h3>
+                    {{ result.detail|e }}
+                </h3>
+                {% endif %}
+                <div class="card-actions absolute bottom-0 right-0 m-2">
+                    <a class="btn btn-ghost btn-square" href="{{ result.url|e }}" target="_blank"
+                        title="Open in Spotify">
+                        <!-- Spotify -->
+                        <iconify-icon icon="clarity:link-line" style="font-size: 24px"></iconify-icon>
+                    </a>
+                    <button id="download-{{ result.url|e }}" class="btn btn-primary {% if key == 'songs' %}btn-square{% endif %}"
+                        title="{{ action }}"
+                        data-on-click="$song_url = '{{ result.url|e }}'; @post('/client/download/'); ">
+                        <!-- download -->
+                        <iconify-icon icon="clarity:floppy-line" style="font-size: 24px"></iconify-icon>
+                        {% if key != 'songs' %}
+                        {{ action }}
+                        {% endif %}
+                    </button>
+                </div>
             </div>
         </div>
+        {% endfor %}
     </div>
+    {% endif %}
     {% endfor %}
 </div>

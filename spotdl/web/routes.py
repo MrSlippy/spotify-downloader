@@ -23,6 +23,7 @@ from spotdl.utils.config import get_spotdl_path
 from spotdl.utils.ffmpeg import FFMPEG_FORMATS
 from spotdl.types.song import Song
 from spotdl.utils.search import get_simple_songs
+from spotdl.utils.spotify import SpotifyClient
 from spotdl.utils.web import Client, app_state, validate_search_term
 from spotdl.web.utils import Signals, datastar_response, handle_signals
 
@@ -42,8 +43,17 @@ LIST_TIMEOUT = 600
 # How many error messages to keep per client for the downloads page.
 MAX_NOTICE_ERRORS = 20
 
-# How many search results to show.
+# How many search results to show, songs and then the other kinds.
 SEARCH_RESULT_LIMIT = 20
+SEARCH_GROUP_LIMITS = {"albums": 8, "playlists": 8, "artists": 5}
+
+# The kinds of search result, in the order they are shown.
+SEARCH_GROUPS = [
+    ("songs", "Songs", "Song", "Download this song"),
+    ("albums", "Albums", "Album", "Download the whole album"),
+    ("playlists", "Playlists", "Playlist", "Download the whole playlist"),
+    ("artists", "Artists", "Artist", "Download everything by this artist"),
+]
 
 
 class ClientNotices:
@@ -197,8 +207,8 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
 
     try:
         # The Spotify lookup blocks, keep it off the event loop
-        songs = await asyncio.wait_for(
-            asyncio.to_thread(search_songs, signals.search_term),
+        results = await asyncio.wait_for(
+            asyncio.to_thread(search_everything, signals.search_term),
             timeout=SEARCH_TIMEOUT,
         )
     except asyncio.TimeoutError:
@@ -217,7 +227,7 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
         yield SSE.patch_elements(search_message(f"Search failed: {exception}"))
         return
 
-    if not songs:
+    if not any(results.values()):
         yield SSE.patch_elements(
             search_message(
                 f"No results for \"{signals.search_term}\".", kind="alert-info"
@@ -227,7 +237,8 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
 
     yield SSE.patch_elements(
         templates.get_template("search-list.html.j2").render(
-            songs=songs,
+            results=results,
+            groups=SEARCH_GROUPS,
         )
     )
 
@@ -445,6 +456,225 @@ def search_songs(search_term: str) -> List[Song]:
     return songs
 
 
+def spotify_url(uri: Optional[str]) -> Optional[str]:
+    """
+    Turn a `spotify:album:id` uri into an open.spotify.com url.
+    """
+
+    parts = (uri or "").split(":")
+    if len(parts) != 3 or parts[0] != "spotify" or not parts[2]:
+        return None
+
+    return f"https://open.spotify.com/{parts[1]}/{parts[2]}"
+
+
+def first_image(sources: Any) -> Optional[str]:
+    """
+    Get the url of the first image in a list of image sources.
+    """
+
+    if isinstance(sources, list) and sources and isinstance(sources[0], dict):
+        return sources[0].get("url")
+
+    return None
+
+
+def artist_names(artists: Any) -> List[str]:
+    """
+    Get the artist names from a search result's artists.
+    """
+
+    names = []
+    for artist in (artists or {}).get("items") or []:
+        name = ((artist or {}).get("profile") or {}).get("name")
+        if name:
+            names.append(name)
+
+    return names
+
+
+def result_card(  # pylint: disable=too-many-arguments
+    name: Any,
+    url: Optional[str],
+    *,
+    subtitle: str = "",
+    detail: str = "",
+    cover_url: Optional[str] = None,
+    explicit: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Build one entry of the search result list, or None if it can't be used.
+    """
+
+    if not name or not url:
+        return None
+
+    return {
+        "name": str(name),
+        "url": url,
+        "subtitle": subtitle,
+        "detail": detail,
+        "cover_url": cover_url,
+        "explicit": explicit,
+    }
+
+
+def parse_grouped_search(search_data: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Sort Spotify's combined search response into songs, albums, playlists
+    and artists.
+
+    ### Arguments
+    - search_data: The `searchV2` part of the response.
+
+    ### Returns
+    - a dict with a list of result cards for each kind.
+    """
+
+    results: Dict[str, List[Dict[str, Any]]] = {
+        "songs": [],
+        "albums": [],
+        "playlists": [],
+        "artists": [],
+    }
+
+    def add(group: str, card: Optional[Dict[str, Any]], limit: int) -> None:
+        if card is not None and len(results[group]) < limit:
+            results[group].append(card)
+
+    for item in (search_data.get("tracksV2") or {}).get("items") or []:
+        data = ((item or {}).get("item") or {}).get("data") or {}
+        if data.get("__typename") != "Track":
+            continue
+        album = data.get("albumOfTrack") or {}
+        add(
+            "songs",
+            result_card(
+                data.get("name"),
+                spotify_url(data.get("uri")),
+                subtitle=" \u2022 ".join(artist_names(data.get("artists"))),
+                detail=album.get("name") or "",
+                cover_url=first_image((album.get("coverArt") or {}).get("sources")),
+                explicit=(data.get("contentRating") or {}).get("label") == "EXPLICIT",
+            ),
+            SEARCH_RESULT_LIMIT,
+        )
+
+    for item in (search_data.get("albumsV2") or {}).get("items") or []:
+        data = (item or {}).get("data") or {}
+        if data.get("__typename") != "Album":
+            continue
+        year = (data.get("date") or {}).get("year")
+        kind = str(data.get("type") or "album").replace("_", " ").capitalize()
+        add(
+            "albums",
+            result_card(
+                data.get("name"),
+                spotify_url(data.get("uri")),
+                subtitle=" \u2022 ".join(artist_names(data.get("artists"))),
+                detail=f"{kind} \u2022 {year}" if year else kind,
+                cover_url=first_image((data.get("coverArt") or {}).get("sources")),
+            ),
+            SEARCH_GROUP_LIMITS["albums"],
+        )
+
+    for item in (search_data.get("playlists") or {}).get("items") or []:
+        data = (item or {}).get("data") or {}
+        if data.get("__typename") != "Playlist":
+            continue
+        owner = ((data.get("ownerV2") or {}).get("data") or {}).get("name")
+        images = (data.get("images") or {}).get("items") or []
+        add(
+            "playlists",
+            result_card(
+                data.get("name"),
+                spotify_url(data.get("uri")),
+                subtitle=f"By {owner}" if owner else "",
+                cover_url=first_image((images[0] or {}).get("sources"))
+                if images
+                else None,
+            ),
+            SEARCH_GROUP_LIMITS["playlists"],
+        )
+
+    for item in (search_data.get("artists") or {}).get("items") or []:
+        data = (item or {}).get("data") or {}
+        if data.get("__typename") != "Artist":
+            continue
+        avatar = (data.get("visuals") or {}).get("avatarImage") or {}
+        add(
+            "artists",
+            result_card(
+                (data.get("profile") or {}).get("name"),
+                spotify_url(data.get("uri")),
+                detail="All albums and singles",
+                cover_url=first_image(avatar.get("sources")),
+            ),
+            SEARCH_GROUP_LIMITS["artists"],
+        )
+
+    return results
+
+
+def grouped_search(search_term: str) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Search Spotify for songs, albums, playlists and artists in one request.
+    Only works with the default (free) Spotify client, whose search already
+    fetches all of them and then drops everything but the songs.
+    """
+
+    # pylint: disable=import-outside-toplevel
+    from spotapi.public import client_pool
+    from spotapi.song import Song as SpotapiSong
+
+    client = client_pool.get()
+    try:
+        response = SpotapiSong(client=client).query_songs(
+            search_term, limit=SEARCH_RESULT_LIMIT
+        )
+    finally:
+        client_pool.put(client)
+
+    return parse_grouped_search(response["data"]["searchV2"])
+
+
+def search_everything(search_term: str) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Search Spotify and sort the results by kind, so the user can tell a song
+    from an album, playlist or artist. Falls back to songs only when the
+    combined search isn't available.
+
+    ### Arguments
+    - search_term: The search term to use.
+
+    ### Returns
+    - a dict with a list of result cards for each kind.
+    """
+
+    if not SpotifyClient.is_using_official_api():
+        try:
+            return grouped_search(search_term)
+        except Exception as exception:  # pylint: disable=broad-exception-caught
+            app_state.logger.warning(
+                f"Combined search failed, showing songs only: {exception}"
+            )
+
+    songs = []
+    for song in search_songs(search_term):
+        card = result_card(
+            song.name,
+            song.url,
+            subtitle=" \u2022 ".join(song.artists or []),
+            detail=song.album_name or "",
+            cover_url=song.cover_url,
+            explicit=bool(song.explicit),
+        )
+        if card is not None:
+            songs.append(card)
+
+    return {"songs": songs, "albums": [], "playlists": [], "artists": []}
+
+
 def search_message(message: str, kind: str = "alert-error") -> str:
     """
     Render a message in place of the search results.
@@ -566,7 +796,13 @@ async def run_download(client: Client, url: str) -> bool:
 
         app_state.logger.info(f"[{client.client_id}] Downloading {len(songs)} song(s)")
         total = len(songs)
-        notices.status = f"Downloading {total} song{'s' if total != 1 else ''}..."
+        list_names = {getattr(song, "list_name", None) for song in songs}
+        source = ""
+        if len(list_names) == 1 and None not in list_names and "" not in list_names:
+            source = f" from {list_names.pop()}"
+        notices.status = (
+            f"Downloading {total} song{'s' if total != 1 else ''}{source}..."
+        )
 
         # Show the whole queue straight away, not just the songs in progress
         tracker = client.downloader.progress_handler.progress_tracker
@@ -625,6 +861,12 @@ async def gen_download(signals: Signals):
         yield SSE.patch_elements(
             templates.get_template("status-disconnected.html.j2").render()
         )
+        return
+
+    if "/track/" not in signals.song_url:
+        # A whole album, playlist or artist, show its queue instead of a tick
+        start_download(client, signals.song_url)
+        yield SSE.redirect("/downloads")
         return
 
     button_id = html.escape(f"download-{signals.song_url}", quote=True)

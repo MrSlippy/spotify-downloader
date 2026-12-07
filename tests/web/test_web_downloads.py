@@ -200,7 +200,7 @@ def test_text_search_error_is_shown(monkeypatch):
     def broken(term):
         raise RuntimeError("spotify is down")
 
-    monkeypatch.setattr(routes, "search_songs", broken)
+    monkeypatch.setattr(routes, "search_everything", broken)
 
     async def run():
         response = await routes.handle_get_client_search(
@@ -215,7 +215,7 @@ def test_text_search_error_is_shown(monkeypatch):
 
 
 def test_text_search_with_no_results_says_so(monkeypatch):
-    monkeypatch.setattr(routes, "search_songs", lambda term: [])
+    monkeypatch.setattr(routes, "search_everything", lambda term: {"songs": [], "albums": [], "playlists": [], "artists": []})
 
     async def run():
         response = await routes.handle_get_client_search(
@@ -234,9 +234,9 @@ def test_slow_search_does_not_block_the_server(monkeypatch):
 
     def slow(term):
         time.sleep(0.3)
-        return []
+        return {"songs": [], "albums": [], "playlists": [], "artists": []}
 
-    monkeypatch.setattr(routes, "search_songs", slow)
+    monkeypatch.setattr(routes, "search_everything", slow)
 
     async def run():
         ticks = 0
@@ -261,9 +261,9 @@ def test_slow_search_does_not_block_the_server(monkeypatch):
 def test_search_timeout_is_reported(monkeypatch):
     def slow(term):
         time.sleep(0.3)
-        return []
+        return {"songs": [], "albums": [], "playlists": [], "artists": []}
 
-    monkeypatch.setattr(routes, "search_songs", slow)
+    monkeypatch.setattr(routes, "search_everything", slow)
     monkeypatch.setattr(routes, "SEARCH_TIMEOUT", 0.05)
 
     async def run():
@@ -316,6 +316,200 @@ def test_search_builds_results_from_one_spotify_call(monkeypatch):
     assert songs[0].cover_url == "http://cover/big"
     assert songs[0].url == "https://open.spotify.com/track/id0"
 
-    page = routes.templates.get_template("search-list.html.j2").render(songs=songs)
-    assert "Song 0" in page
-    assert "https://open.spotify.com/track/id0" in page
+
+
+def wrap(typename, data):
+    return {"data": dict(data, __typename=typename)}
+
+
+SEARCH_RESPONSE = {
+    "tracksV2": {
+        "items": [
+            {
+                "item": {
+                    "data": {
+                        "__typename": "Track",
+                        "name": "A <b>Song</b>",
+                        "uri": "spotify:track:t1",
+                        "contentRating": {"label": "EXPLICIT"},
+                        "artists": {
+                            "items": [
+                                {"profile": {"name": "Artist A"}},
+                                {"profile": {"name": "Artist B"}},
+                            ]
+                        },
+                        "albumOfTrack": {
+                            "name": "An Album",
+                            "coverArt": {"sources": [{"url": "http://cover/t1"}]},
+                        },
+                    }
+                }
+            },
+            {"item": {"data": {"__typename": "NotFound"}}},
+            None,
+        ]
+    },
+    "albumsV2": {
+        "items": [
+            wrap(
+                "Album",
+                {
+                    "name": "An Album",
+                    "uri": "spotify:album:a1",
+                    "type": "ALBUM",
+                    "date": {"year": 2021},
+                    "artists": {"items": [{"profile": {"name": "Artist A"}}]},
+                    "coverArt": {"sources": [{"url": "http://cover/a1"}]},
+                },
+            ),
+            wrap("PreRelease", {"name": "Not out yet"}),
+        ]
+    },
+    "playlists": {
+        "items": [
+            wrap(
+                "Playlist",
+                {
+                    "name": "A Playlist",
+                    "uri": "spotify:playlist:p1",
+                    "ownerV2": {"data": {"name": "Someone"}},
+                    "images": {"items": [{"sources": [{"url": "http://cover/p1"}]}]},
+                },
+            ),
+            wrap("Playlist", {"name": "No link", "uri": None}),
+        ]
+    },
+    "artists": {
+        "items": [
+            wrap(
+                "Artist",
+                {
+                    "profile": {"name": "Artist A"},
+                    "uri": "spotify:artist:r1",
+                    "visuals": {"avatarImage": None},
+                },
+            )
+        ]
+    },
+}
+
+
+def test_search_results_are_sorted_by_kind():
+    results = routes.parse_grouped_search(SEARCH_RESPONSE)
+
+    assert [card["url"] for card in results["songs"]] == [
+        "https://open.spotify.com/track/t1"
+    ]
+    assert results["songs"][0]["explicit"] is True
+    assert results["songs"][0]["subtitle"] == "Artist A \u2022 Artist B"
+    assert results["songs"][0]["detail"] == "An Album"
+    assert [card["url"] for card in results["albums"]] == [
+        "https://open.spotify.com/album/a1"
+    ]
+    assert results["albums"][0]["detail"] == "Album \u2022 2021"
+    assert [card["url"] for card in results["playlists"]] == [
+        "https://open.spotify.com/playlist/p1"
+    ]
+    assert results["playlists"][0]["subtitle"] == "By Someone"
+    assert [card["url"] for card in results["artists"]] == [
+        "https://open.spotify.com/artist/r1"
+    ]
+    assert results["artists"][0]["cover_url"] is None
+
+
+def test_search_page_labels_each_kind():
+    results = routes.parse_grouped_search(SEARCH_RESPONSE)
+
+    page = routes.templates.get_template("search-list.html.j2").render(
+        results=results, groups=routes.SEARCH_GROUPS
+    )
+
+    for heading in ("Songs", "Albums", "Playlists", "Artists"):
+        assert heading in page
+    assert "Download the whole album" in page
+    assert "Download the whole playlist" in page
+    assert "Download everything by this artist" in page
+    assert "https://open.spotify.com/album/a1" in page
+    assert "A &lt;b&gt;Song&lt;/b&gt;" in page
+    assert "<b>Song</b>" not in page
+
+
+def test_empty_kinds_are_left_out_of_the_page():
+    results = {"songs": [], "albums": [], "playlists": [], "artists": []}
+    results["albums"] = routes.parse_grouped_search(SEARCH_RESPONSE)["albums"]
+
+    page = routes.templates.get_template("search-list.html.j2").render(
+        results=results, groups=routes.SEARCH_GROUPS
+    )
+
+    assert "Albums" in page
+    assert "Songs" not in page
+    assert "Playlists" not in page
+
+
+def test_search_falls_back_to_songs_only(monkeypatch):
+    """If the combined search breaks, songs must still be found"""
+
+    def broken(term):
+        raise RuntimeError("spotify changed something")
+
+    song = SimpleNamespace(
+        name="Song",
+        url="https://open.spotify.com/track/t1",
+        artists=["Artist A"],
+        album_name="Album",
+        cover_url=None,
+        explicit=False,
+    )
+    monkeypatch.setattr(routes, "grouped_search", broken)
+    monkeypatch.setattr(routes, "search_songs", lambda term: [song])
+    monkeypatch.setattr(
+        routes.SpotifyClient, "is_using_official_api", classmethod(lambda cls: False)
+    )
+
+    results = routes.search_everything("some song")
+
+    assert [card["name"] for card in results["songs"]] == ["Song"]
+    assert results["albums"] == []
+
+
+def test_album_button_starts_download_and_shows_the_queue(monkeypatch):
+    songs = [make_song("one"), make_song("two")]
+    monkeypatch.setattr(routes, "get_simple_songs", lambda query, **_: songs)
+
+    async def run():
+        response = await routes.handle_post_client_download(
+            {"client_id": "abc123", "song_url": ALBUM_URL}
+        )
+        body = await read(response)
+        client = app_state.clients["abc123"]
+        await finish_background_tasks()
+        return body, client
+
+    body, client = asyncio.run(run())
+
+    assert "/downloads" in body
+    assert sorted(client.downloader.downloaded) == ["one", "two"]
+
+
+def test_status_names_the_list_being_downloaded(monkeypatch):
+    songs = [make_song("one"), make_song("two")]
+    for song in songs:
+        song.list_name = "INSIDE"
+    seen = []
+
+    class Recorder(routes.ClientNotices):
+        def __setattr__(self, name, value):
+            if name == "status":
+                seen.append(value)
+            super().__setattr__(name, value)
+
+    monkeypatch.setattr(routes, "ClientNotices", Recorder)
+    monkeypatch.setattr(routes, "get_simple_songs", lambda query, **_: songs)
+
+    async def run():
+        client = await routes.get_or_restore_client("abc123")
+        return await routes.start_download(client, ALBUM_URL)
+
+    assert asyncio.run(run()) is True
+    assert "Downloading 2 songs from INSIDE..." in seen
