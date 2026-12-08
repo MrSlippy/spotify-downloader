@@ -66,8 +66,15 @@
                     <a class="btn btn-primary" href="/select?q={{ result.url|urlencode }}"
                         title="See the songs and choose which to download">
                         <iconify-icon icon="clarity:list-line" style="font-size: 24px"></iconify-icon>
-                        {{ action }}
+                        Choose songs
                     </a>
+                    {% if action %}
+                    <button class="btn btn-primary btn-square" title="{{ action }}"
+                        data-on-click="$song_url = '{{ result.url|e }}'; @post('/client/download/all'); ">
+                        <!-- download everything -->
+                        <iconify-icon icon="clarity:floppy-line" style="font-size: 24px"></iconify-icon>
+                    </button>
+                    {% endif %}
                     {% endif %}
                 </div>
             </div>

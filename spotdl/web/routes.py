@@ -53,9 +53,9 @@ SEARCH_GROUP_LIMITS = {"albums": 8, "playlists": 8, "artists": 5}
 # The kinds of search result, in the order they are shown.
 SEARCH_GROUPS = [
     ("songs", "Songs", "Song", "Download this song"),
-    ("albums", "Albums", "Album", "Choose songs"),
-    ("playlists", "Playlists", "Playlist", "Choose songs"),
-    ("artists", "Artists", "Artist", "Choose songs"),
+    ("albums", "Albums", "Album", "Download the whole album"),
+    ("playlists", "Playlists", "Playlist", "Download the whole playlist"),
+    ("artists", "Artists", "Artist", ""),
 ]
 
 
@@ -128,14 +128,18 @@ async def home(request: Request):
 
 
 @router.get("/search")
-async def search(q: Optional[str], request: Request):
+async def search(q: Optional[str], request: Request, kind: Optional[str] = None):
     """
     Handle the search input.
     """
     return templates.TemplateResponse(
         request=request,
         name="search.html.j2",
-        context={"__version__": __version__, "search_term": q},
+        context={
+            "__version__": __version__,
+            "search_term": q,
+            "search_kind": search_kind(kind),
+        },
     )
 
 
@@ -222,6 +226,7 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
     app_state.logger.info("Loading search...")
     signals = handle_signals(datastar_signals)
     app_state.logger.info(f"[{signals.client_id}] Search term: {signals.search_term}")
+    kind = search_kind((datastar_signals or {}).get("search_kind"))
     is_valid_url = validate_search_term(signals.search_term)
 
     if is_valid_url:
@@ -235,7 +240,7 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
     try:
         # The Spotify lookup blocks, keep it off the event loop
         results = await asyncio.wait_for(
-            asyncio.to_thread(search_everything, signals.search_term),
+            asyncio.to_thread(search_everything, signals.search_term, kind),
             timeout=SEARCH_TIMEOUT,
         )
     except asyncio.TimeoutError:
@@ -255,9 +260,10 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
         return
 
     if not any(results.values()):
+        what = kind if kind else "results"
         yield SSE.patch_elements(
             search_message(
-                f"No results for \"{signals.search_term}\".", kind="alert-info"
+                f"No {what} found for \"{signals.search_term}\".", kind="alert-info"
             )
         )
         return
@@ -487,6 +493,34 @@ async def handle_get_client_select(datastar_signals: ReadSignals):
     )
 
 
+@router.post("/client/download/all")
+@datastar_response
+async def handle_post_client_download_all(datastar_signals: ReadSignals):
+    """
+    Download everything behind an album or playlist link, without choosing.
+    Used by the download button of an album or playlist search result.
+    """
+    signals = handle_signals(datastar_signals)
+    if not validate_search_term(signals.song_url):
+        app_state.logger.warning(
+            f"[{signals.client_id}] Not a Spotify link: {signals.song_url}"
+        )
+        return
+
+    client = await get_or_restore_client(signals.client_id)
+    if client is None:
+        app_state.logger.warning(
+            f"Client {signals.client_id} not found, cannot load downloads."
+        )
+        yield SSE.patch_elements(
+            templates.get_template("status-disconnected.html.j2").render()
+        )
+        return
+
+    start_download(client, signals.song_url)
+    yield SSE.redirect("/downloads")
+
+
 @router.post("/client/download/selected")
 @datastar_response
 async def handle_post_client_download_selected(datastar_signals: ReadSignals):
@@ -569,6 +603,17 @@ def search_songs(search_term: str) -> List[Song]:
     return songs
 
 
+def search_kind(value: Any) -> str:
+    """
+    Get the kind of result a search is limited to: "songs", "albums",
+    "playlists", "artists", or "" for all of them.
+    """
+
+    kinds = {key for key, _, _, _ in SEARCH_GROUPS}
+
+    return value if isinstance(value, str) and value in kinds else ""
+
+
 def spotify_url(uri: Optional[str]) -> Optional[str]:
     """
     Turn a `spotify:album:id` uri into an open.spotify.com url.
@@ -632,13 +677,16 @@ def result_card(  # pylint: disable=too-many-arguments
     }
 
 
-def parse_grouped_search(search_data: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+def parse_grouped_search(
+    search_data: Dict[str, Any], only: str = ""
+) -> Dict[str, List[Dict[str, Any]]]:
     """
     Sort Spotify's combined search response into songs, albums, playlists
     and artists.
 
     ### Arguments
     - search_data: The `searchV2` part of the response.
+    - only: Keep just this kind, and show more of it.
 
     ### Returns
     - a dict with a list of result cards for each kind.
@@ -652,6 +700,8 @@ def parse_grouped_search(search_data: Dict[str, Any]) -> Dict[str, List[Dict[str
     }
 
     def add(group: str, card: Optional[Dict[str, Any]], limit: int) -> None:
+        if only:
+            limit = SEARCH_RESULT_LIMIT if group == only else 0
         if card is not None and len(results[group]) < limit:
             results[group].append(card)
 
@@ -729,7 +779,7 @@ def parse_grouped_search(search_data: Dict[str, Any]) -> Dict[str, List[Dict[str
     return results
 
 
-def grouped_search(search_term: str) -> Dict[str, List[Dict[str, Any]]]:
+def grouped_search(search_term: str, only: str = "") -> Dict[str, List[Dict[str, Any]]]:
     """
     Search Spotify for songs, albums, playlists and artists in one request.
     Only works with the default (free) Spotify client, whose search already
@@ -748,10 +798,12 @@ def grouped_search(search_term: str) -> Dict[str, List[Dict[str, Any]]]:
     finally:
         client_pool.put(client)
 
-    return parse_grouped_search(response["data"]["searchV2"])
+    return parse_grouped_search(response["data"]["searchV2"], only)
 
 
-def search_everything(search_term: str) -> Dict[str, List[Dict[str, Any]]]:
+def search_everything(
+    search_term: str, only: str = ""
+) -> Dict[str, List[Dict[str, Any]]]:
     """
     Search Spotify and sort the results by kind, so the user can tell a song
     from an album, playlist or artist. Falls back to songs only when the
@@ -759,6 +811,7 @@ def search_everything(search_term: str) -> Dict[str, List[Dict[str, Any]]]:
 
     ### Arguments
     - search_term: The search term to use.
+    - only: Limit the results to "songs", "albums", "playlists" or "artists".
 
     ### Returns
     - a dict with a list of result cards for each kind.
@@ -766,14 +819,14 @@ def search_everything(search_term: str) -> Dict[str, List[Dict[str, Any]]]:
 
     if not SpotifyClient.is_using_official_api():
         try:
-            return grouped_search(search_term)
+            return grouped_search(search_term, only)
         except Exception as exception:  # pylint: disable=broad-exception-caught
             app_state.logger.warning(
                 f"Combined search failed, showing songs only: {exception}"
             )
 
     songs = []
-    for song in search_songs(search_term):
+    for song in search_songs(search_term) if only in ("", "songs") else []:
         card = result_card(
             song.name,
             song.url,

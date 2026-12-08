@@ -136,7 +136,7 @@ def test_failed_songs_are_counted_and_reported(monkeypatch):
 
 
 def test_text_search_error_is_shown(monkeypatch):
-    def broken(term):
+    def broken(term, kind=""):
         raise RuntimeError("spotify is down")
 
     monkeypatch.setattr(routes, "search_everything", broken)
@@ -154,7 +154,7 @@ def test_text_search_error_is_shown(monkeypatch):
 
 
 def test_text_search_with_no_results_says_so(monkeypatch):
-    monkeypatch.setattr(routes, "search_everything", lambda term: {"songs": [], "albums": [], "playlists": [], "artists": []})
+    monkeypatch.setattr(routes, "search_everything", lambda term, kind="": {"songs": [], "albums": [], "playlists": [], "artists": []})
 
     async def run():
         response = await routes.handle_get_client_search(
@@ -171,7 +171,7 @@ def test_text_search_with_no_results_says_so(monkeypatch):
 def test_slow_search_does_not_block_the_server(monkeypatch):
     """The event loop must keep running while Spotify is being queried"""
 
-    def slow(term):
+    def slow(term, kind=""):
         time.sleep(0.3)
         return {"songs": [], "albums": [], "playlists": [], "artists": []}
 
@@ -198,7 +198,7 @@ def test_slow_search_does_not_block_the_server(monkeypatch):
 
 
 def test_search_timeout_is_reported(monkeypatch):
-    def slow(term):
+    def slow(term, kind=""):
         time.sleep(0.3)
         return {"songs": [], "albums": [], "playlists": [], "artists": []}
 
@@ -369,8 +369,12 @@ def test_search_page_labels_each_kind():
     assert "/select?q=https%3A//open.spotify.com/album/a1" in page
     assert "/select?q=https%3A//open.spotify.com/playlist/p1" in page
     assert "/select?q=https%3A//open.spotify.com/artist/r1" in page
-    # Only songs have a button that downloads straight away
+    # A song, an album and a playlist each have a download button, an artist
+    # can only be opened to choose from
     assert page.count("@post('/client/download/')") == 1
+    assert page.count("@post('/client/download/all')") == 2
+    assert page.count('title="Download the whole album"') == 1
+    assert page.count('title="Download the whole playlist"') == 1
     assert "A &lt;b&gt;Song&lt;/b&gt;" in page
     assert "<b>Song</b>" not in page
 
@@ -636,4 +640,94 @@ def test_choose_page_scripts_are_in_the_page_not_the_patch():
     for function in ("pickSongs", "pickedSongs", "countPickedSongs"):
         assert f"function {function}(" in page
         assert f"{function}(" in patch
+
+
+def test_album_download_button_downloads_every_song(monkeypatch):
+    songs = [make_listed_song("one"), make_listed_song("two")]
+    queries = []
+
+    def fake_get_simple_songs(query, **_):
+        queries.append(query)
+        return songs
+
+    monkeypatch.setattr(routes, "get_simple_songs", fake_get_simple_songs)
+
+    async def run():
+        response = await routes.handle_post_client_download_all(
+            {"client_id": "abc123", "song_url": ALBUM_URL}
+        )
+        body = await read(response)
+        client = app_state.clients["abc123"]
+        await finish_background_tasks()
+        return body, client
+
+    body, client = asyncio.run(run())
+
+    assert "/downloads" in body
+    assert queries == [[ALBUM_URL]]
+    assert sorted(client.downloader.downloaded) == ["one", "two"]
+    assert routes.client_notices["abc123"].status == "Finished: 2 of 2 downloaded."
+
+
+def test_download_all_ignores_anything_but_a_spotify_link(monkeypatch):
+    monkeypatch.setattr(
+        routes, "start_download", lambda *a, **k: pytest.fail("must not download")
+    )
+
+    async def run():
+        response = await routes.handle_post_client_download_all(
+            {"client_id": "abc123", "song_url": "https://example.com/album/abc"}
+        )
+        return await read(response)
+
+    assert "/downloads" not in asyncio.run(run())
+
+
+def test_search_can_be_limited_to_one_kind():
+    albums = [
+        wrap(
+            "Album",
+            {"name": f"Album {index}", "uri": f"spotify:album:a{index}"},
+        )
+        for index in range(30)
+    ]
+    response = dict(SEARCH_RESPONSE, albumsV2={"items": albums})
+
+    everything = routes.parse_grouped_search(response)
+    only_albums = routes.parse_grouped_search(response, only="albums")
+
+    assert len(everything["albums"]) == routes.SEARCH_GROUP_LIMITS["albums"]
+    assert len(only_albums["albums"]) == routes.SEARCH_RESULT_LIMIT
+    assert only_albums["songs"] == []
+    assert only_albums["playlists"] == []
+    assert only_albums["artists"] == []
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("albums", "albums"), ("songs", "songs"), ("", ""), (None, ""), ("junk", "")],
+)
+def test_unknown_search_kinds_mean_everything(value, expected):
+    assert routes.search_kind(value) == expected
+
+
+def test_search_handler_passes_the_chosen_kind(monkeypatch):
+    seen = []
+
+    def fake_search(term, kind=""):
+        seen.append((term, kind))
+        return {"songs": [], "albums": [], "playlists": [], "artists": []}
+
+    monkeypatch.setattr(routes, "search_everything", fake_search)
+
+    async def run():
+        response = await routes.handle_get_client_search(
+            {"client_id": "abc123", "search_term": "fire", "search_kind": "albums"}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert seen == [("fire", "albums")]
+    assert "No albums found" in body
 

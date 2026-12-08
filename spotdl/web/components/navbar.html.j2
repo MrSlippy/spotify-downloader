@@ -6,12 +6,32 @@
     </div>
     <button class="text-lg font-bold">spotDL</button>
   </div>
-  <div class="hidden sm:flex px-2 mx-2 navbar-center w-96 space-x-4">
+  <div class="hidden sm:flex px-2 mx-2 navbar-center w-[36rem] space-x-4">
     <div id="search-input" data-signals="{search_term: '', loading: false}"
       class="flex flex-row items-center space-x-4 w-full"
       data-on-load="@get('/client/component/search-input-rotating-placeholder')">
+      <select id="search-kind" class="select select-bordered text-base-content w-36" title="What to search for"
+        onchange="localStorage.setItem('search_kind', this.value)">
+        <option value="">All</option>
+        <option value="songs">Songs</option>
+        <option value="albums">Albums</option>
+        <option value="artists">Artists</option>
+        <option value="playlists">Playlists</option>
+      </select>
+      <script>
+        // Show the kind this page was searched with, otherwise the last one used
+        (() => {
+          const fromPage = new URLSearchParams(window.location.search).get('kind');
+          const kind = fromPage !== null ? fromPage : (localStorage.getItem('search_kind') || '');
+          const select = document.getElementById('search-kind');
+          select.value = kind;
+          if (select.selectedIndex < 0) {
+            select.value = '';
+          }
+        })();
+      </script>
       {% include "search-input-rotating-placeholder.html.j2" %}
-      <button id="search-button" class="btn btn-circle btn-primary" data-on-click="goto('/search?q=' + $search_term )">
+      <button id="search-button" class="btn btn-circle btn-primary" data-on-click="searchFor($search_term)">
         <iconify-icon icon="clarity:search-line" style="font-size: 24px"></iconify-icon>
         {# <iconify-icon icon="clarity:download-line" style="font-size: 24px"></iconify-icon> #}
       </button>

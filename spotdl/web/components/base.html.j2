@@ -37,6 +37,15 @@
     function goto(location) {
         window.location.href = location;
     }
+
+    function searchFor(term) {
+        const kind = document.getElementById('search-kind');
+        let location = '/search?q=' + encodeURIComponent(term || '');
+        if (kind && kind.value) {
+            location += '&kind=' + encodeURIComponent(kind.value);
+        }
+        goto(location);
+    }
 </script>
 
 <body data-signals="{'client_id': ''}"
