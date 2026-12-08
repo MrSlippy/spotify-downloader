@@ -1107,6 +1107,37 @@ def start_download(
     return task
 
 
+async def download_one(client: Client, song: Song) -> bool:
+    """
+    Download one song. A failure is noted with its reason straight away, so
+    the downloads page can show it while the rest of a list is still going.
+
+    ### Arguments
+    - client: The client that asked for the download.
+    - song: The song to download.
+
+    ### Returns
+    - True if the song was downloaded.
+    """
+
+    failures = failed_downloads.setdefault(client.client_id, {})
+    result: Any
+    try:
+        result = await client.downloader.pool_download(song)
+    except Exception as exception:  # pylint: disable=broad-exception-caught
+        result = exception
+
+    if not isinstance(result, BaseException) and result[1] is not None:
+        failures.pop(song.url, None)
+        return True
+
+    reason = failure_reason(client.downloader, song, result)
+    app_state.logger.error(f"Failure downloading {song.name}: {reason}")
+    client.downloader.progress_handler.progress_tracker.update(song, 0, "Error")
+    failures[song.url] = (song, reason)
+    return False
+
+
 async def run_download(
     client: Client, url: str = "", songs: Optional[List[Song]] = None
 ) -> bool:
@@ -1159,23 +1190,8 @@ async def run_download(
             if song.url not in tracker.songs:
                 tracker.update(song, 0, "Queued")
 
-        results = await asyncio.gather(
-            *(client.downloader.pool_download(song) for song in songs),
-            return_exceptions=True,
-        )
-
-        failed = 0
-        failures = failed_downloads.setdefault(client.client_id, {})
-        for song, result in zip(songs, results):
-            if not isinstance(result, BaseException) and result[1] is not None:
-                failures.pop(song.url, None)
-                continue
-
-            failed += 1
-            reason = failure_reason(client.downloader, song, result)
-            app_state.logger.error(f"Failure downloading {song.name}: {reason}")
-            tracker.update(song, 0, "Error")
-            failures[song.url] = (song, reason)
+        results = await asyncio.gather(*(download_one(client, song) for song in songs))
+        failed = results.count(False)
 
         notices.status = f"Finished: {total - failed} of {total} downloaded."
         return failed == 0

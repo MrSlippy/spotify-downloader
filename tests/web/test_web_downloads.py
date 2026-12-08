@@ -203,6 +203,38 @@ def test_retrying_an_unknown_song_downloads_nothing():
     assert len(routes.failed_downloads["abc123"]) == 2
 
 
+def test_failure_is_shown_while_the_rest_still_downloads():
+    songs = [make_song("one"), make_song("two")]
+
+    async def run():
+        client = await routes.get_or_restore_client("abc123")
+        client.downloader.fail.add("one")
+        slow = asyncio.Event()
+        real = client.downloader.pool_download
+
+        async def pool_download(song):
+            if song.name == "two":
+                await slow.wait()
+            return await real(song)
+
+        client.downloader.pool_download = pool_download
+        task = routes.start_download(client, songs=songs)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        seen = dict(routes.failed_downloads["abc123"])
+        still_running = not task.done()
+        slow.set()
+        await task
+        return seen, still_running
+
+    seen, still_running = asyncio.run(run())
+
+    assert still_running
+    assert list(seen) == [songs[0].url]
+    assert "No matching audio" in seen[songs[0].url][1]
+
+
 def test_failure_without_a_reason_says_so():
     song = make_song("one")
     assert "gave no reason" in routes.failure_reason(None, song, (song, None))
