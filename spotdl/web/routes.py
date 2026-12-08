@@ -10,7 +10,7 @@ import re
 import uuid
 from pathlib import Path
 from urllib.parse import quote
-from typing import Any, Dict, List, Optional, Set, cast
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 # from datastar_py.sse import DatastarEvent
 from datastar_py.fastapi import ReadSignals
@@ -86,6 +86,29 @@ client_notices: Dict[str, ClientNotices] = {}
 # clients that own them so a returning page gets the same client back.
 background_tasks: Set["asyncio.Task[Any]"] = set()
 busy_clients: Dict[str, Client] = {}
+
+# Songs that failed to download, per client id and then per song url, with the
+# reason. Kept so the downloads page can show why and offer a retry.
+failed_downloads: Dict[str, Dict[str, Tuple[Song, str]]] = {}
+
+# What a downloader error means in plain words, matched on lower case text
+AGE_HINT = "YouTube says this is age restricted, it needs a cookies file."
+FAILURE_HINTS = [
+    ("no results found", "No matching audio was found on YouTube."),
+    ("confirm your age", AGE_HINT),
+    ("age-restricted", AGE_HINT),
+    ("inappropriate for some users", AGE_HINT),
+    ("not a bot", "YouTube is treating this server as a bot, try again later."),
+    ("429", "YouTube is rate limiting this server, try again later."),
+    ("too many requests", "YouTube is rate limiting this server, try again later."),
+    ("video unavailable", "The matching YouTube video is unavailable."),
+    ("permission denied", "The server isn't allowed to write to the music folder."),
+    ("no space left", "The music folder's disk is full."),
+    ("timed out", "The connection timed out, try again."),
+    ("timeout", "The connection timed out, try again."),
+    ("ffmpeg", "Converting the audio failed."),
+]
+MAX_REASON_LENGTH = 300
 
 # Reloads the page shortly, by when the browser has stored its client id.
 # Gives up after a few tries so a broken session can't reload forever.
@@ -263,7 +286,7 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
         what = kind if kind else "results"
         yield SSE.patch_elements(
             search_message(
-                f"No {what} found for \"{signals.search_term}\".", kind="alert-info"
+                f'No {what} found for "{signals.search_term}".', kind="alert-info"
             )
         )
         return
@@ -304,6 +327,12 @@ async def handle_get_client_downloads(datastar_signals: ReadSignals):
                 client_song_downloads=list(client_song_downloads.values()),
                 status=notices.status,
                 errors=list(notices.errors),
+                failures={
+                    url: reason
+                    for url, (_, reason) in failed_downloads.get(
+                        client.client_id, {}
+                    ).items()
+                },
             )
         )
         await asyncio.sleep(1)
@@ -472,7 +501,9 @@ async def handle_get_client_select(datastar_signals: ReadSignals):
         )
         return
     except Exception as exception:  # pylint: disable=broad-exception-caught
-        app_state.logger.error(f"[{signals.client_id}] Couldn't read {url}: {exception}")
+        app_state.logger.error(
+            f"[{signals.client_id}] Couldn't read {url}: {exception}"
+        )
         yield SSE.patch_elements(select_message(f"Couldn't read the link: {exception}"))
         return
 
@@ -519,6 +550,36 @@ async def handle_post_client_download_all(datastar_signals: ReadSignals):
 
     start_download(client, signals.song_url)
     yield SSE.redirect("/downloads")
+
+
+@router.post("/client/download/retry")
+@datastar_response
+async def handle_post_client_download_retry(
+    datastar_signals: ReadSignals, song: str = ""
+):
+    """
+    Try failed downloads again, one song if its url is given, else all of them.
+    """
+    signals = handle_signals(datastar_signals)
+    client = await get_or_restore_client(signals.client_id)
+    if client is None:
+        yield SSE.patch_elements(
+            templates.get_template("status-disconnected.html.j2").render()
+        )
+        return
+
+    failures = failed_downloads.get(client.client_id, {})
+    urls = [song] if song else list(failures)
+    songs = [failures.pop(url)[0] for url in urls if url in failures]
+    if not songs:
+        return
+
+    app_state.logger.info(f"[{client.client_id}] Retrying {len(songs)} song(s)")
+    tracker = client.downloader.progress_handler.progress_tracker
+    for retried in songs:
+        tracker.update(retried, 0, "Queued")
+
+    start_download(client, songs=songs)
 
 
 @router.post("/client/download/selected")
@@ -753,9 +814,9 @@ def parse_grouped_search(
                 data.get("name"),
                 spotify_url(data.get("uri")),
                 subtitle=f"By {owner}" if owner else "",
-                cover_url=first_image((images[0] or {}).get("sources"))
-                if images
-                else None,
+                cover_url=(
+                    first_image((images[0] or {}).get("sources")) if images else None
+                ),
             ),
             SEARCH_GROUP_LIMITS["playlists"],
         )
@@ -1104,20 +1165,17 @@ async def run_download(
         )
 
         failed = 0
+        failures = failed_downloads.setdefault(client.client_id, {})
         for song, result in zip(songs, results):
-            if isinstance(result, BaseException):
-                failed += 1
-                app_state.logger.error(f"Failure downloading {song.name}: {result}")
-                tracker.update(song, 0, "Error")
-                notices.add_error(f"{song.display_name}: {result}")
-            elif result[1] is None:
-                failed += 1
-                app_state.logger.error(f"Failure downloading {song.name}")
-                tracker.update(song, 0, "Error")
-                notices.add_error(
-                    f"{song.display_name}: download failed, "
-                    "see the server log for the reason."
-                )
+            if not isinstance(result, BaseException) and result[1] is not None:
+                failures.pop(song.url, None)
+                continue
+
+            failed += 1
+            reason = failure_reason(client.downloader, song, result)
+            app_state.logger.error(f"Failure downloading {song.name}: {reason}")
+            tracker.update(song, 0, "Error")
+            failures[song.url] = (song, reason)
 
         notices.status = f"Finished: {total - failed} of {total} downloaded."
         return failed == 0
@@ -1135,6 +1193,56 @@ async def run_download(
         notices.add_error(f"Couldn't download {what}: {exception}")
 
     return False
+
+
+def explain_failure(raw: str) -> str:
+    """
+    Turn a downloader error into something a person can act on.
+
+    ### Arguments
+    - raw: The error text, may be empty.
+
+    ### Returns
+    - a plain explanation, followed by the original text if there is one.
+    """
+
+    raw = " ".join(raw.split())
+    if len(raw) > MAX_REASON_LENGTH:
+        raw = raw[:MAX_REASON_LENGTH] + "..."
+    if not raw:
+        return "The downloader gave no reason, the server log may say more."
+
+    lowered = raw.lower()
+    for needle, hint in FAILURE_HINTS:
+        if needle in lowered:
+            return f"{hint} ({raw})"
+
+    return raw
+
+
+def failure_reason(downloader: Any, song: Song, result: Any) -> str:
+    """
+    Find out why a song wasn't downloaded.
+
+    ### Arguments
+    - downloader: The downloader that tried, it keeps a list of its errors.
+    - song: The song that failed.
+    - result: What the download returned or raised.
+
+    ### Returns
+    - the reason, in plain words where it is a known one.
+    """
+
+    if isinstance(result, BaseException):
+        return explain_failure(f"{result.__class__.__name__}: {result}")
+
+    # The downloader swallows its errors and notes them as "<url> - <error>"
+    prefix = f"{song.url} - "
+    for error in reversed(getattr(downloader, "errors", None) or []):
+        if str(error).startswith(prefix):
+            return explain_failure(str(error)[len(prefix) :])
+
+    return explain_failure("")
 
 
 async def gen_download(signals: Signals):

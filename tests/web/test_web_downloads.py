@@ -40,10 +40,14 @@ class FakeDownloader:
         self.progress_handler = SimpleNamespace(progress_tracker=FakeTracker())
         self.downloaded = []
         self.fail = set()
+        self.errors = []
 
     async def pool_download(self, song):
         await asyncio.sleep(0)
         if song.name in self.fail:
+            self.errors.append(
+                f"{song.url} - LookupError: No results found for song: {song.name}"
+            )
             return song, None
         self.downloaded.append(song.name)
         return song, f"/music/{song.name}.mp3"
@@ -69,6 +73,7 @@ def fake_app_state(monkeypatch):
     monkeypatch.setattr(routes, "busy_clients", {})
     monkeypatch.setattr(routes, "background_tasks", set())
     monkeypatch.setattr(routes, "pending_selections", {})
+    monkeypatch.setattr(routes, "failed_downloads", {})
     monkeypatch.setattr(
         web_utils, "Downloader", lambda settings, loop=None: FakeDownloader(settings)
     )
@@ -130,9 +135,81 @@ def test_failed_songs_are_counted_and_reported(monkeypatch):
 
     assert succeeded is False
     assert notices.status == "Finished: 1 of 2 downloaded."
-    assert len(notices.errors) == 1
-    assert "Artist - two" in notices.errors[0]
+    assert notices.errors == []
     assert tracker.songs[songs[1].url].message == "Error"
+
+    # The reason is kept with the song and shown on its row, with a retry
+    failures = routes.failed_downloads["abc123"]
+    assert list(failures) == [songs[1].url]
+    reason = failures[songs[1].url][1]
+    assert reason.startswith("No matching audio was found on YouTube.")
+    assert "No results found for song: two" in reason
+
+    for song in songs:
+        song.cover_url = song.album_name = song.artist = ""
+    page = routes.templates.get_template("download-list.html.j2").render(
+        client_song_downloads=list(tracker.songs.values()),
+        status=notices.status,
+        errors=[],
+        failures={url: why for url, (_, why) in failures.items()},
+    )
+    assert "No matching audio was found on YouTube." in page
+    assert "Retry failed (1)" in page
+    assert page.count("/client/download/retry?song=") == 1
+    assert "retry?song=https%3A//open.spotify.com/track/two" in page
+
+
+def retry(song_url=""):
+    """Fail song two of two, then retry with the downloader working again"""
+
+    songs = [make_song("one"), make_song("two"), make_song("three")]
+
+    async def run():
+        client = await routes.get_or_restore_client("abc123")
+        client.downloader.fail.update({"two", "three"})
+        await routes.start_download(client, songs=songs)
+        client.downloader.fail.clear()
+        client.downloader.downloaded.clear()
+        await read(
+            await routes.handle_post_client_download_retry(
+                {"client_id": "abc123"}, song=song_url
+            )
+        )
+        await finish_background_tasks()
+        return client
+
+    return asyncio.run(run()), songs
+
+
+def test_retry_all_downloads_every_failed_song():
+    client, _ = retry()
+
+    assert sorted(client.downloader.downloaded) == ["three", "two"]
+    assert routes.failed_downloads["abc123"] == {}
+    assert routes.client_notices["abc123"].status == "Finished: 2 of 2 downloaded."
+
+
+def test_retry_one_song_leaves_the_other_failures():
+    client, songs = retry(song_url="https://open.spotify.com/track/two")
+
+    assert client.downloader.downloaded == ["two"]
+    assert list(routes.failed_downloads["abc123"]) == [songs[2].url]
+
+
+def test_retrying_an_unknown_song_downloads_nothing():
+    client, _ = retry(song_url="https://open.spotify.com/track/nope")
+
+    assert client.downloader.downloaded == []
+    assert len(routes.failed_downloads["abc123"]) == 2
+
+
+def test_failure_without_a_reason_says_so():
+    song = make_song("one")
+    assert "gave no reason" in routes.failure_reason(None, song, (song, None))
+    assert routes.failure_reason(None, song, OSError("Permission denied: /music")) == (
+        "The server isn't allowed to write to the music folder. "
+        "(OSError: Permission denied: /music)"
+    )
 
 
 def test_text_search_error_is_shown(monkeypatch):
@@ -154,7 +231,16 @@ def test_text_search_error_is_shown(monkeypatch):
 
 
 def test_text_search_with_no_results_says_so(monkeypatch):
-    monkeypatch.setattr(routes, "search_everything", lambda term, kind="": {"songs": [], "albums": [], "playlists": [], "artists": []})
+    monkeypatch.setattr(
+        routes,
+        "search_everything",
+        lambda term, kind="": {
+            "songs": [],
+            "albums": [],
+            "playlists": [],
+            "artists": [],
+        },
+    )
 
     async def run():
         response = await routes.handle_get_client_search(
@@ -254,7 +340,6 @@ def test_search_builds_results_from_one_spotify_call(monkeypatch):
     assert songs[0].album_name == "Album"
     assert songs[0].cover_url == "http://cover/big"
     assert songs[0].url == "https://open.spotify.com/track/id0"
-
 
 
 def wrap(typename, data):
@@ -629,9 +714,9 @@ def test_choose_page_waits_for_a_new_browsers_session():
 def test_choose_page_scripts_are_in_the_page_not_the_patch():
     """A script inside patched-in markup never runs, so the buttons would be dead"""
 
-    page = (routes.templates.env.loader.get_source(
-        routes.templates.env, "select.html.j2"
-    ))[0]
+    page = (
+        routes.templates.env.loader.get_source(routes.templates.env, "select.html.j2")
+    )[0]
     patch = routes.templates.get_template("select-list.html.j2").render(
         title="INSIDE",
         total=1,
@@ -732,4 +817,3 @@ def test_search_handler_passes_the_chosen_kind(monkeypatch):
 
     assert seen == [("fire", "albums")]
     assert "No albums found" in body
-

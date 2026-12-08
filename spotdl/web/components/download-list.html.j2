@@ -20,6 +20,15 @@
             <span>{{ error|e }}</span>
         </div>
         {% endfor %}
+        {% if failures %}
+        <div class="my-2">
+        <button class="btn btn-primary" title="Try every failed song again"
+            data-on-click="@post('/client/download/retry')">
+            <iconify-icon icon="clarity:refresh-line" style="font-size: 24px"></iconify-icon>
+            Retry failed ({{ failures|length }})
+        </button>
+        </div>
+        {% endif %}
         {% if client_song_downloads|length == 0 and (status or errors) %}
         {% elif client_song_downloads|length == 0 %}
         <div class="alert alert-error shadow-lg">
@@ -53,7 +62,8 @@
                     {# <div v-if="client_song_download.isErrored()" class="badge badge-error gap-2">
                         error
                     </div> #}
-                    <span class="badge">
+                    {% set failed = failures and client_song_download.song.url in failures %}
+                    <span class="badge {{ 'badge-error' if failed else '' }}">
                         {{ client_song_download.message }}
                     </span>
                     {# <button class="btn btn-error btn-outline btn-square"
@@ -61,7 +71,15 @@
                         <Icon icon="clarity:trash-line" class="h-6 w-6" />
                     </button> #}
                     {# {{client_song_download}} #}
-                    {% if client_song_download.progress == 100 %}
+                    {% if failed %}
+                    <span class="text-error text-sm">
+                        {{ failures[client_song_download.song.url]|e }}
+                    </span>
+                    <button class="btn btn-square btn-ghost" title="Try this song again"
+                        data-on-click="@post('/client/download/retry?song={{ client_song_download.song.url|urlencode }}')">
+                        <iconify-icon icon="clarity:refresh-line" style="font-size: 24px"></iconify-icon>
+                    </button>
+                    {% elif client_song_download.progress == 100 %}
                     <a class="btn btn-square btn-ghost" data-attr="{href:'/api/download/file?file={{ client_song_download.path|urlencode|replace('
                         /', '%2f' ) }}&client_id=' + $client_id}" download>
                         <iconify-icon icon="clarity:download-line" style="font-size: 24px"></iconify-icon>
