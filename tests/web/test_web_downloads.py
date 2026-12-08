@@ -68,6 +68,7 @@ def fake_app_state(monkeypatch):
     monkeypatch.setattr(routes, "client_notices", {})
     monkeypatch.setattr(routes, "busy_clients", {})
     monkeypatch.setattr(routes, "background_tasks", set())
+    monkeypatch.setattr(routes, "pending_selections", {})
     monkeypatch.setattr(
         web_utils, "Downloader", lambda settings, loop=None: FakeDownloader(settings)
     )
@@ -87,68 +88,6 @@ async def read(response):
 async def finish_background_tasks():
     while routes.background_tasks:
         await asyncio.gather(*routes.background_tasks)
-
-
-def test_album_url_downloads_every_song(monkeypatch):
-    songs = [make_song("one"), make_song("two"), make_song("three")]
-    queries = []
-
-    def fake_get_simple_songs(query, **_):
-        queries.append(query)
-        return songs
-
-    monkeypatch.setattr(routes, "get_simple_songs", fake_get_simple_songs)
-
-    async def run():
-        response = await routes.handle_get_client_search(
-            {"client_id": "abc123", "search_term": ALBUM_URL}
-        )
-        body = await read(response)
-        client = app_state.clients["abc123"]
-        await finish_background_tasks()
-        return body, client
-
-    body, client = asyncio.run(run())
-
-    assert "/downloads" in body
-    assert queries == [[ALBUM_URL]]
-    assert sorted(client.downloader.downloaded) == ["one", "three", "two"]
-    assert routes.client_notices["abc123"].status == "Finished: 3 of 3 downloaded."
-    assert routes.client_notices["abc123"].errors == []
-    assert not routes.busy_clients
-
-
-def test_unknown_client_id_is_restored_under_the_same_id(monkeypatch):
-    """After a server restart the browser still sends its old id"""
-
-    monkeypatch.setattr(routes, "get_simple_songs", lambda query, **_: [])
-
-    async def run():
-        response = await routes.handle_get_client_search(
-            {"client_id": "stale-id", "search_term": ALBUM_URL}
-        )
-        body = await read(response)
-        await finish_background_tasks()
-        return body
-
-    body = asyncio.run(run())
-
-    assert "/downloads" in body
-    assert "stale-id" in app_state.clients
-
-
-def test_url_without_usable_session_shows_a_message():
-    async def run():
-        response = await routes.handle_get_client_search(
-            {"client_id": "", "search_term": ALBUM_URL}
-        )
-        return await read(response)
-
-    body = asyncio.run(run())
-
-    assert "alert-error" in body
-    assert "/downloads" not in body
-    assert not app_state.clients
 
 
 def test_failed_lookup_is_shown_on_the_downloads_page(monkeypatch):
@@ -426,10 +365,12 @@ def test_search_page_labels_each_kind():
 
     for heading in ("Songs", "Albums", "Playlists", "Artists"):
         assert heading in page
-    assert "Download the whole album" in page
-    assert "Download the whole playlist" in page
-    assert "Download everything by this artist" in page
-    assert "https://open.spotify.com/album/a1" in page
+    assert "Choose songs" in page
+    assert "/select?q=https%3A//open.spotify.com/album/a1" in page
+    assert "/select?q=https%3A//open.spotify.com/playlist/p1" in page
+    assert "/select?q=https%3A//open.spotify.com/artist/r1" in page
+    # Only songs have a button that downloads straight away
+    assert page.count("@post('/client/download/')") == 1
     assert "A &lt;b&gt;Song&lt;/b&gt;" in page
     assert "<b>Song</b>" not in page
 
@@ -473,25 +414,6 @@ def test_search_falls_back_to_songs_only(monkeypatch):
     assert results["albums"] == []
 
 
-def test_album_button_starts_download_and_shows_the_queue(monkeypatch):
-    songs = [make_song("one"), make_song("two")]
-    monkeypatch.setattr(routes, "get_simple_songs", lambda query, **_: songs)
-
-    async def run():
-        response = await routes.handle_post_client_download(
-            {"client_id": "abc123", "song_url": ALBUM_URL}
-        )
-        body = await read(response)
-        client = app_state.clients["abc123"]
-        await finish_background_tasks()
-        return body, client
-
-    body, client = asyncio.run(run())
-
-    assert "/downloads" in body
-    assert sorted(client.downloader.downloaded) == ["one", "two"]
-
-
 def test_status_names_the_list_being_downloaded(monkeypatch):
     songs = [make_song("one"), make_song("two")]
     for song in songs:
@@ -513,3 +435,187 @@ def test_status_names_the_list_being_downloaded(monkeypatch):
 
     assert asyncio.run(run()) is True
     assert "Downloading 2 songs from INSIDE..." in seen
+
+
+def make_listed_song(name, album="Album", list_name="INSIDE"):
+    song = make_song(name)
+    song.artists = ["Artist"]
+    song.album_name = album
+    song.list_name = list_name
+    return song
+
+
+def test_pasted_link_opens_the_choose_page_without_downloading(monkeypatch):
+    def must_not_run(*args, **kwargs):
+        pytest.fail("a pasted link must not download or look anything up")
+
+    monkeypatch.setattr(routes, "get_simple_songs", must_not_run)
+    monkeypatch.setattr(routes, "start_download", must_not_run)
+
+    async def run():
+        response = await routes.handle_get_client_search(
+            {"client_id": "abc123", "search_term": ALBUM_URL}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert "/select?q=https%3A%2F%2Fopen.spotify.com%2Falbum%2Fabc" in body
+    assert not routes.background_tasks
+
+
+def test_album_button_opens_the_choose_page_without_downloading(monkeypatch):
+    monkeypatch.setattr(
+        routes, "start_download", lambda *a, **k: pytest.fail("must not download")
+    )
+
+    async def run():
+        response = await routes.handle_post_client_download(
+            {"client_id": "abc123", "song_url": ALBUM_URL}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert "/select?q=" in body
+
+
+def test_choose_page_lists_every_song_ticked(monkeypatch):
+    songs = [make_listed_song("one"), make_listed_song("two")]
+    monkeypatch.setattr(routes, "get_simple_songs", lambda query, **_: songs)
+
+    async def run():
+        response = await routes.handle_get_client_select(
+            {"client_id": "stale-id", "select_url": ALBUM_URL}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert "INSIDE" in body
+    assert body.count('class="checkbox song-pick"') == 2
+    assert 'value="0" checked' in body and 'value="1" checked' in body
+    assert "Download selected" in body
+    # An id the server had forgotten is restored, not replaced
+    assert routes.pending_selections["stale-id"] == songs
+    assert not routes.background_tasks
+
+
+def test_choose_page_groups_an_artist_by_album(monkeypatch):
+    songs = [
+        make_listed_song("one", album="First", list_name="Artist"),
+        make_listed_song("two", album="First", list_name="Artist"),
+        make_listed_song("three", album="Second", list_name="Artist"),
+    ]
+
+    groups = routes.selection_groups(songs, by_album=True)
+
+    assert [group["title"] for group in groups] == ["First", "Second"]
+    assert [song["index"] for song in groups[0]["songs"]] == [0, 1]
+    assert [song["index"] for song in groups[1]["songs"]] == [2]
+    assert routes.selection_groups(songs, by_album=False)[0]["title"] == ""
+
+
+@pytest.mark.parametrize(
+    "url, message",
+    [
+        ("not a link", "isn"),
+    ],
+)
+def test_choose_page_explains_what_is_wrong(url, message):
+    async def run():
+        response = await routes.handle_get_client_select(
+            {"client_id": "", "select_url": url}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert "alert-error" in body
+    assert message in body
+
+
+def test_choose_page_shows_lookup_errors(monkeypatch):
+    def broken(query, **_):
+        raise ValueError("Invalid URL")
+
+    monkeypatch.setattr(routes, "get_simple_songs", broken)
+
+    async def run():
+        response = await routes.handle_get_client_select(
+            {"client_id": "abc123", "select_url": ALBUM_URL}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert "alert-error" in body
+    assert "Invalid URL" in body
+
+
+def choose(selected, songs):
+    """List songs for a client, then download the chosen positions"""
+
+    async def run():
+        client = await routes.get_or_restore_client("abc123")
+        routes.pending_selections["abc123"] = songs
+        response = await routes.handle_post_client_download_selected(
+            {"client_id": "abc123", "selected": selected}
+        )
+        body = await read(response)
+        await finish_background_tasks()
+        return body, client
+
+    return asyncio.run(run())
+
+
+def test_only_the_ticked_songs_are_downloaded():
+    songs = [make_listed_song(name) for name in ("one", "two", "three")]
+
+    body, client = choose("2,0", songs)
+
+    assert "/downloads" in body
+    assert sorted(client.downloader.downloaded) == ["one", "three"]
+    assert routes.client_notices["abc123"].status == "Finished: 2 of 2 downloaded."
+
+
+@pytest.mark.parametrize("selected", ["", None, "nonsense", "7,-1,1.5"])
+def test_nothing_ticked_downloads_nothing(selected):
+    songs = [make_listed_song("one"), make_listed_song("two")]
+
+    body, client = choose(selected, songs)
+
+    assert "Tick at least one song" in body
+    assert "/downloads" not in body
+    assert client.downloader.downloaded == []
+
+
+def test_expired_list_asks_for_a_reload():
+    async def run():
+        response = await routes.handle_post_client_download_selected(
+            {"client_id": "abc123", "selected": "0"}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert "expired" in body
+    assert not routes.background_tasks
+
+
+def test_choose_page_waits_for_a_new_browsers_session():
+    """A browser's first request has no client id yet, retry instead of failing"""
+
+    async def run():
+        response = await routes.handle_get_client_select(
+            {"client_id": "", "select_url": ALBUM_URL}
+        )
+        return await read(response)
+
+    body = asyncio.run(run())
+
+    assert "Starting your session" in body
+    assert "alert-error" not in body
+    assert "spotdl_session_retry" in body
+    assert "location.reload" in body
+

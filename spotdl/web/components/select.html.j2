@@ -1,0 +1,18 @@
+{% extends "base.html.j2" %}
+
+{% block content %}
+
+<div data-signals='{"select_url": {{ select_url|tojson }}, "selected": ""}'>
+    <div class="min-h-screen">
+        <span id="select-list" class="hero-content">
+            <button class="btn btn-sm btn-ghost" data-on-load="@get('/client/select')">
+                <span class="loading loading-spinner">
+                </span>
+                READING FROM SPOTIFY
+            </button>
+        </span>
+    </div>
+</div>
+
+
+{% endblock content %}

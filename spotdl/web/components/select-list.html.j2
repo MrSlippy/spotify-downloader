@@ -1,0 +1,67 @@
+<div id="select-list" class="w-full">
+    <script>
+        sessionStorage.removeItem('spotdl_session_retry');
+        function pickSongs(scope, checked) {
+            scope.querySelectorAll('.song-pick, .group-pick').forEach(box => box.checked = checked);
+            countPickedSongs();
+        }
+        function pickedSongs() {
+            return Array.from(document.querySelectorAll('.song-pick:checked')).map(box => box.value).join(',');
+        }
+        function countPickedSongs() {
+            const count = document.querySelectorAll('.song-pick:checked').length;
+            document.querySelectorAll('.picked-count').forEach(label => label.textContent = count);
+        }
+    </script>
+    <div class="m-2">
+        <h1 class="m-4 text-xl">
+            {{ title|e }}
+            <span class="badge badge-neutral mx-1">{{ total }} song{% if total != 1 %}s{% endif %}</span>
+        </h1>
+        <div class="m-4 flex flex-wrap gap-2 items-center">
+            <button class="btn btn-sm" onclick="pickSongs(document, true)">Select all</button>
+            <button class="btn btn-sm" onclick="pickSongs(document, false)">Select none</button>
+            <button class="btn btn-primary"
+                data-on-click="$selected = pickedSongs(); @post('/client/download/selected')">
+                <iconify-icon icon="clarity:floppy-line" style="font-size: 24px"></iconify-icon>
+                Download selected (<span class="picked-count">{{ total }}</span>)
+            </button>
+        </div>
+        <div id="select-status"></div>
+
+        {% for group in groups %}
+        <div class="song-group card card-bordered my-2 shadow-lg card-compact bg-base-100">
+            {% if group.title %}
+            <label class="flex items-center gap-3 px-4 pt-3 pb-1 cursor-pointer font-bold">
+                <input type="checkbox" class="checkbox group-pick" checked
+                    onclick="pickSongs(this.closest('.song-group'), this.checked)" />
+                <span>{{ group.title|e }}</span>
+                <span class="badge badge-primary">Album</span>
+                <span class="badge badge-neutral">{{ group.songs|length }}</span>
+            </label>
+            {% endif %}
+            {% for song in group.songs %}
+            <label class="flex items-center gap-3 px-4 py-2 cursor-pointer {% if group.title %}pl-8{% endif %}">
+                <input type="checkbox" class="checkbox song-pick" value="{{ song.index }}" checked
+                    onclick="countPickedSongs()" />
+                <span>{{ song.name|e }}</span>
+                {% if song.artists %}
+                <span class="opacity-60">{{ song.artists|e }}</span>
+                {% endif %}
+                {% if song.album %}
+                <span class="opacity-40">{{ song.album|e }}</span>
+                {% endif %}
+            </label>
+            {% endfor %}
+        </div>
+        {% endfor %}
+
+        <div class="m-4">
+            <button class="btn btn-primary"
+                data-on-click="$selected = pickedSongs(); @post('/client/download/selected')">
+                <iconify-icon icon="clarity:floppy-line" style="font-size: 24px"></iconify-icon>
+                Download selected (<span class="picked-count">{{ total }}</span>)
+            </button>
+        </div>
+    </div>
+</div>

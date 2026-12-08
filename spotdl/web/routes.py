@@ -2,11 +2,14 @@
 Module which contains the web client routes and functions.
 """
 
+# pylint: disable=too-many-lines
+
 import asyncio
 import html
 import re
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 from typing import Any, Dict, List, Optional, Set, cast
 
 # from datastar_py.sse import DatastarEvent
@@ -50,9 +53,9 @@ SEARCH_GROUP_LIMITS = {"albums": 8, "playlists": 8, "artists": 5}
 # The kinds of search result, in the order they are shown.
 SEARCH_GROUPS = [
     ("songs", "Songs", "Song", "Download this song"),
-    ("albums", "Albums", "Album", "Download the whole album"),
-    ("playlists", "Playlists", "Playlist", "Download the whole playlist"),
-    ("artists", "Artists", "Artist", "Download everything by this artist"),
+    ("albums", "Albums", "Album", "Choose songs"),
+    ("playlists", "Playlists", "Playlist", "Choose songs"),
+    ("artists", "Artists", "Artist", "Choose songs"),
 ]
 
 
@@ -84,6 +87,30 @@ client_notices: Dict[str, ClientNotices] = {}
 background_tasks: Set["asyncio.Task[Any]"] = set()
 busy_clients: Dict[str, Client] = {}
 
+# Reloads the page shortly, by when the browser has stored its client id.
+# Gives up after a few tries so a broken session can't reload forever.
+SESSION_RETRY_SCRIPT = """
+(() => {
+    const key = 'spotdl_session_retry';
+    const tries = Number(sessionStorage.getItem(key) || 0);
+    if (tries < 3) {
+        sessionStorage.setItem(key, String(tries + 1));
+        setTimeout(() => window.location.reload(), 800);
+        return;
+    }
+    sessionStorage.removeItem(key);
+    const message = document.querySelector('#select-list .alert span');
+    if (message) {
+        message.textContent =
+            "Your session isn't ready. Reload the page and try again.";
+    }
+})();
+"""
+
+# The songs behind the link each client is choosing from, in the order they
+# are listed on the page. The page sends back positions in this list.
+pending_selections: Dict[str, List[Song]] = {}
+
 
 # PATHS
 
@@ -109,6 +136,18 @@ async def search(q: Optional[str], request: Request):
         request=request,
         name="search.html.j2",
         context={"__version__": __version__, "search_term": q},
+    )
+
+
+@router.get("/select")
+async def select(q: Optional[str], request: Request):
+    """
+    Handle the page for choosing which songs of a link to download.
+    """
+    return templates.TemplateResponse(
+        request=request,
+        name="select.html.j2",
+        context={"__version__": __version__, "select_url": q or ""},
     )
 
 
@@ -186,23 +225,11 @@ async def handle_get_client_search(datastar_signals: ReadSignals):
     is_valid_url = validate_search_term(signals.search_term)
 
     if is_valid_url:
-        client = await get_or_restore_client(signals.client_id)
-        if client is None:
-            yield SSE.patch_elements(
-                search_message(
-                    "Your session isn't ready yet. Reload the page and try again.",
-                )
-            )
-            return
-
-        # Start the download in the background, then show the downloads page.
-        # The download must not depend on this response, the redirect ends it.
+        # Show what the link contains and let the user choose, don't download
         app_state.logger.info(
-            f"[{signals.client_id}] Valid URL detected, redirecting to downloads..."
+            f"[{signals.client_id}] Valid URL detected, showing its songs..."
         )
-        signals.song_url = signals.search_term
-        start_download(client, signals.song_url)
-        yield SSE.redirect("/downloads")
+        yield SSE.redirect(select_page_url(signals.search_term))
         return
 
     try:
@@ -399,6 +426,91 @@ async def handle_post_client_download(datastar_signals: ReadSignals):
     signals = handle_signals(datastar_signals)
     async for update in gen_download(signals):
         yield update
+
+
+@router.get("/client/select")
+@datastar_response
+async def handle_get_client_select(datastar_signals: ReadSignals):
+    """
+    List the songs behind a link so the user can choose which to download.
+    """
+    signals = handle_signals(datastar_signals)
+    url = str((datastar_signals or {}).get("select_url") or "")
+    app_state.logger.info(f"[{signals.client_id}] Listing songs of: {url}")
+
+    if not validate_search_term(url):
+        yield SSE.patch_elements(
+            select_message("That isn't a Spotify song, album, playlist or artist link.")
+        )
+        return
+
+    client = await get_or_restore_client(signals.client_id)
+    if client is None:
+        # A browser's first ever request has no client id yet, it arrives
+        # with the response to /client/load. Reload once that has happened.
+        yield SSE.patch_elements(
+            select_message("Starting your session...", kind="alert-info")
+        )
+        yield SSE.execute_script(SESSION_RETRY_SCRIPT)
+        return
+
+    try:
+        songs = await fetch_songs(client, url)
+    except asyncio.TimeoutError:
+        app_state.logger.error(f"[{signals.client_id}] Timed out reading {url}")
+        yield SSE.patch_elements(
+            select_message(
+                f"Spotify didn't answer within {LIST_TIMEOUT} seconds. "
+                "It may be rate limiting this server, try again later."
+            )
+        )
+        return
+    except Exception as exception:  # pylint: disable=broad-exception-caught
+        app_state.logger.error(f"[{signals.client_id}] Couldn't read {url}: {exception}")
+        yield SSE.patch_elements(select_message(f"Couldn't read the link: {exception}"))
+        return
+
+    if not songs:
+        yield SSE.patch_elements(
+            select_message("Spotify returned no songs for this link.")
+        )
+        return
+
+    pending_selections[client.client_id] = songs
+    yield SSE.patch_elements(
+        templates.get_template("select-list.html.j2").render(
+            title=selection_title(songs),
+            total=len(songs),
+            groups=selection_groups(songs, by_album="/artist/" in url),
+        )
+    )
+
+
+@router.post("/client/download/selected")
+@datastar_response
+async def handle_post_client_download_selected(datastar_signals: ReadSignals):
+    """
+    Download the songs the user ticked on the choose page.
+    """
+    signals = handle_signals(datastar_signals)
+    client = await get_or_restore_client(signals.client_id)
+    songs = pending_selections.get(signals.client_id)
+    if client is None or not songs:
+        yield SSE.patch_elements(
+            select_status("This list has expired. Reload the page and choose again.")
+        )
+        return
+
+    chosen = chosen_songs(songs, (datastar_signals or {}).get("selected"))
+    if not chosen:
+        yield SSE.patch_elements(select_status("Tick at least one song first."))
+        return
+
+    app_state.logger.info(
+        f"[{signals.client_id}] Chose {len(chosen)} of {len(songs)} song(s)"
+    )
+    start_download(client, songs=chosen)
+    yield SSE.redirect("/downloads")
 
 
 # HELPERS
@@ -689,6 +801,132 @@ def search_message(message: str, kind: str = "alert-error") -> str:
     """
 
 
+def select_page_url(url: str) -> str:
+    """
+    Get the address of the choose page for a Spotify url.
+    """
+
+    return f"/select?q={quote(url, safe='')}"
+
+
+def select_message(message: str, kind: str = "alert-error") -> str:
+    """
+    Render a message in place of the list of songs to choose from.
+    """
+
+    return f"""
+        <span id="select-list" class="hero-content">
+            <div class="alert {kind} shadow-lg">
+                <span>{html.escape(message)}</span>
+            </div>
+        </span>
+    """
+
+
+def select_status(message: str) -> str:
+    """
+    Render a message next to the download button of the choose page.
+    """
+
+    return f"""
+        <div id="select-status">
+            <div class="alert alert-error shadow-lg my-2">
+                <span>{html.escape(message)}</span>
+            </div>
+        </div>
+    """
+
+
+def selection_title(songs: List[Song]) -> str:
+    """
+    Name the list of songs on the choose page.
+    """
+
+    list_names = {getattr(song, "list_name", None) for song in songs}
+    if len(list_names) == 1 and None not in list_names and "" not in list_names:
+        return str(list_names.pop())
+    if len(songs) == 1:
+        return songs[0].display_name
+
+    return "Choose songs"
+
+
+def selection_groups(songs: List[Song], by_album: bool) -> List[Dict[str, Any]]:
+    """
+    Arrange songs for the choose page. Each song keeps its position in the
+    full list, that is what the page sends back.
+
+    ### Arguments
+    - songs: The songs, in order.
+    - by_album: Put each album in a group of its own, used for artists.
+
+    ### Returns
+    - a list of groups, each with a title and its songs.
+    """
+
+    groups: List[Dict[str, Any]] = []
+    for index, song in enumerate(songs):
+        title = (getattr(song, "album_name", None) or "") if by_album else ""
+        if not groups or groups[-1]["title"] != title:
+            groups.append({"title": title, "songs": []})
+        groups[-1]["songs"].append(
+            {
+                "index": index,
+                "name": song.name or song.url,
+                "artists": ", ".join(song.artists or []),
+                "album": "" if by_album else (song.album_name or ""),
+            }
+        )
+
+    return groups
+
+
+def chosen_songs(songs: List[Song], selected: Any) -> List[Song]:
+    """
+    Get the songs at the positions the page sent back.
+
+    ### Arguments
+    - songs: The songs that were listed.
+    - selected: Comma separated positions, as sent by the page.
+
+    ### Returns
+    - the chosen songs in list order, ignoring anything that isn't a position.
+    """
+
+    positions = set()
+    for part in str(selected or "").split(","):
+        part = part.strip()
+        if part.isdigit() and int(part) < len(songs):
+            positions.add(int(part))
+
+    return [songs[position] for position in sorted(positions)]
+
+
+async def fetch_songs(client: Client, url: str) -> List[Song]:
+    """
+    Get the songs behind a song, album, playlist or artist url. The Spotify
+    lookup blocks, so it runs off the event loop.
+
+    ### Errors
+    - asyncio.TimeoutError: if Spotify takes longer than LIST_TIMEOUT.
+    """
+
+    settings = client.downloader.settings
+
+    return await asyncio.wait_for(
+        asyncio.to_thread(
+            get_simple_songs,
+            [url],
+            use_ytm_data=settings["ytm_data"],
+            playlist_numbering=settings["playlist_numbering"],
+            albums_to_ignore=settings["ignore_albums"],
+            album_type=settings["album_type"],
+            playlist_retain_track_cover=settings["playlist_retain_track_cover"],
+        ),
+        timeout=LIST_TIMEOUT,
+    )
+
+
 async def get_or_restore_client(client_id: str) -> Optional[Client]:
     """
     Get the client for an id, re-creating it under the same id if the server
@@ -719,20 +957,24 @@ async def get_or_restore_client(client_id: str) -> Optional[Client]:
     return client
 
 
-def start_download(client: Client, url: str) -> "asyncio.Task[Any]":
+def start_download(
+    client: Client, url: str = "", songs: Optional[List[Song]] = None
+) -> "asyncio.Task[Any]":
     """
-    Download a song, album, playlist or artist url in the background.
+    Download songs in the background, either the ones given or everything
+    behind a song, album, playlist or artist url.
 
     ### Arguments
     - client: The client that asked for the download.
-    - url: The Spotify url.
+    - url: The Spotify url, used when no songs are given.
+    - songs: The songs to download.
 
     ### Returns
     - the background task, it finishes when all songs are done.
     """
 
     busy_clients[client.client_id] = client
-    task = asyncio.ensure_future(run_download(client, url))
+    task = asyncio.ensure_future(run_download(client, url, songs))
     background_tasks.add(task)
 
     def finished(done: "asyncio.Task[Any]") -> None:
@@ -750,21 +992,26 @@ def start_download(client: Client, url: str) -> "asyncio.Task[Any]":
     return task
 
 
-async def run_download(client: Client, url: str) -> bool:
+async def run_download(
+    client: Client, url: str = "", songs: Optional[List[Song]] = None
+) -> bool:
     """
-    Fetch the songs behind a url and download them all. Problems are logged
-    and put on the client's downloads page, this never raises.
+    Download the given songs, or fetch the songs behind a url and download
+    them all. Problems are logged and put on the client's downloads page,
+    this never raises.
 
     ### Arguments
     - client: The client that asked for the download.
-    - url: The Spotify url.
+    - url: The Spotify url, used when no songs are given.
+    - songs: The songs to download.
 
     ### Returns
     - True if every song was downloaded.
     """
 
     notices = get_notices(client.client_id)
-    app_state.logger.info(f"[{client.client_id}] Download requested: {url}")
+    what = url or f"{len(songs or [])} chosen song(s)"
+    app_state.logger.info(f"[{client.client_id}] Download requested: {what}")
 
     # Use the server's output setting, clients can't choose where files go
     if app_state.web_settings.get("web_use_output_dir", False):
@@ -775,22 +1022,9 @@ async def run_download(client: Client, url: str) -> bool:
         )
 
     try:
-        notices.status = "Reading from Spotify..."
-        settings = client.downloader.settings
-        # Handles songs as well as albums, playlists and artists. It blocks,
-        # so keep it off the event loop.
-        songs = await asyncio.wait_for(
-            asyncio.to_thread(
-                get_simple_songs,
-                [url],
-                use_ytm_data=settings["ytm_data"],
-                playlist_numbering=settings["playlist_numbering"],
-                albums_to_ignore=settings["ignore_albums"],
-                album_type=settings["album_type"],
-                playlist_retain_track_cover=settings["playlist_retain_track_cover"],
-            ),
-            timeout=LIST_TIMEOUT,
-        )
+        if songs is None:
+            notices.status = "Reading from Spotify..."
+            songs = await fetch_songs(client, url)
         if not songs:
             raise ValueError("Spotify returned no songs for this link.")
 
@@ -835,16 +1069,16 @@ async def run_download(client: Client, url: str) -> bool:
         return failed == 0
 
     except asyncio.TimeoutError:
-        app_state.logger.error(f"Error downloading! Timed out reading {url}")
+        app_state.logger.error(f"Error downloading! Timed out reading {what}")
         notices.status = None
         notices.add_error(
-            f"Spotify didn't answer within {LIST_TIMEOUT} seconds for {url}. "
+            f"Spotify didn't answer within {LIST_TIMEOUT} seconds for {what}. "
             "It may be rate limiting this server, try again later."
         )
     except Exception as exception:  # pylint: disable=broad-exception-caught
         app_state.logger.error(f"Error downloading! {exception}")
         notices.status = None
-        notices.add_error(f"Couldn't download {url}: {exception}")
+        notices.add_error(f"Couldn't download {what}: {exception}")
 
     return False
 
@@ -864,9 +1098,8 @@ async def gen_download(signals: Signals):
         return
 
     if "/track/" not in signals.song_url:
-        # A whole album, playlist or artist, show its queue instead of a tick
-        start_download(client, signals.song_url)
-        yield SSE.redirect("/downloads")
+        # A whole album, playlist or artist, let the user choose its songs
+        yield SSE.redirect(select_page_url(signals.song_url))
         return
 
     button_id = html.escape(f"download-{signals.song_url}", quote=True)

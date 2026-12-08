@@ -55,15 +55,20 @@
                         <!-- Spotify -->
                         <iconify-icon icon="clarity:link-line" style="font-size: 24px"></iconify-icon>
                     </a>
-                    <button id="download-{{ result.url|e }}" class="btn btn-primary {% if key == 'songs' %}btn-square{% endif %}"
+                    {% if key == 'songs' %}
+                    <button id="download-{{ result.url|e }}" class="btn btn-primary btn-square"
                         title="{{ action }}"
                         data-on-click="$song_url = '{{ result.url|e }}'; @post('/client/download/'); ">
                         <!-- download -->
                         <iconify-icon icon="clarity:floppy-line" style="font-size: 24px"></iconify-icon>
-                        {% if key != 'songs' %}
-                        {{ action }}
-                        {% endif %}
                     </button>
+                    {% else %}
+                    <a class="btn btn-primary" href="/select?q={{ result.url|urlencode }}"
+                        title="See the songs and choose which to download">
+                        <iconify-icon icon="clarity:list-line" style="font-size: 24px"></iconify-icon>
+                        {{ action }}
+                    </a>
+                    {% endif %}
                 </div>
             </div>
         </div>
