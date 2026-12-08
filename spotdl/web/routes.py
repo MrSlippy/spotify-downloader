@@ -477,6 +477,7 @@ async def handle_get_client_select(datastar_signals: ReadSignals):
         return
 
     pending_selections[client.client_id] = songs
+    yield SSE.execute_script("sessionStorage.removeItem('spotdl_session_retry');")
     yield SSE.patch_elements(
         templates.get_template("select-list.html.j2").render(
             title=selection_title(songs),

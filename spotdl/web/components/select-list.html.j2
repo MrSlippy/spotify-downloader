@@ -1,18 +1,4 @@
 <div id="select-list" class="w-full">
-    <script>
-        sessionStorage.removeItem('spotdl_session_retry');
-        function pickSongs(scope, checked) {
-            scope.querySelectorAll('.song-pick, .group-pick').forEach(box => box.checked = checked);
-            countPickedSongs();
-        }
-        function pickedSongs() {
-            return Array.from(document.querySelectorAll('.song-pick:checked')).map(box => box.value).join(',');
-        }
-        function countPickedSongs() {
-            const count = document.querySelectorAll('.song-pick:checked').length;
-            document.querySelectorAll('.picked-count').forEach(label => label.textContent = count);
-        }
-    </script>
     <div class="m-2">
         <h1 class="m-4 text-xl">
             {{ title|e }}

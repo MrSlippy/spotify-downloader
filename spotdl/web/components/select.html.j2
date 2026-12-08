@@ -2,6 +2,28 @@
 
 {% block content %}
 
+{# These must be part of the page itself. The list of songs arrives later as a
+   patch, and a script inside patched-in markup is never run by the browser. #}
+<script>
+    function pickSongs(scope, checked) {
+        scope.querySelectorAll('.song-pick, .group-pick').forEach(box => box.checked = checked);
+        countPickedSongs();
+    }
+    function pickedSongs() {
+        return Array.from(document.querySelectorAll('.song-pick:checked')).map(box => box.value).join(',');
+    }
+    function countPickedSongs() {
+        const count = document.querySelectorAll('.song-pick:checked').length;
+        document.querySelectorAll('.picked-count').forEach(label => label.textContent = count);
+        document.querySelectorAll('.song-group').forEach(group => {
+            const master = group.querySelector('.group-pick');
+            if (master) {
+                master.checked = group.querySelectorAll('.song-pick:checked').length > 0;
+            }
+        });
+    }
+</script>
+
 <div data-signals='{"select_url": {{ select_url|tojson }}, "selected": ""}'>
     <div class="min-h-screen">
         <span id="select-list" class="hero-content">

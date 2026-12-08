@@ -619,3 +619,21 @@ def test_choose_page_waits_for_a_new_browsers_session():
     assert "spotdl_session_retry" in body
     assert "location.reload" in body
 
+
+def test_choose_page_scripts_are_in_the_page_not_the_patch():
+    """A script inside patched-in markup never runs, so the buttons would be dead"""
+
+    page = (routes.templates.env.loader.get_source(
+        routes.templates.env, "select.html.j2"
+    ))[0]
+    patch = routes.templates.get_template("select-list.html.j2").render(
+        title="INSIDE",
+        total=1,
+        groups=routes.selection_groups([make_listed_song("one")], by_album=False),
+    )
+
+    assert "<script" not in patch
+    for function in ("pickSongs", "pickedSongs", "countPickedSongs"):
+        assert f"function {function}(" in page
+        assert f"{function}(" in patch
+
