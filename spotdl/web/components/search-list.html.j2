@@ -70,7 +70,11 @@
                     </a>
                     {% if action %}
                     <button class="btn btn-primary btn-square" title="{{ action }}"
+                        {% if key == 'artists' %}
+                        data-on-click="if (confirm('Download every song by this artist? That can be hundreds of songs.')) { $song_url = '{{ result.url|e }}'; @post('/client/download/all'); }">
+                        {% else %}
                         data-on-click="$song_url = '{{ result.url|e }}'; @post('/client/download/all'); ">
+                        {% endif %}
                         <!-- download everything -->
                         <iconify-icon icon="clarity:floppy-line" style="font-size: 24px"></iconify-icon>
                     </button>

@@ -55,7 +55,7 @@ SEARCH_GROUPS = [
     ("songs", "Songs", "Song", "Download this song"),
     ("albums", "Albums", "Album", "Download the whole album"),
     ("playlists", "Playlists", "Playlist", "Download the whole playlist"),
-    ("artists", "Artists", "Artist", ""),
+    ("artists", "Artists", "Artist", "Download everything by this artist"),
 ]
 
 

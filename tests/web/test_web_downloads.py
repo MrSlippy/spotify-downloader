@@ -369,10 +369,12 @@ def test_search_page_labels_each_kind():
     assert "/select?q=https%3A//open.spotify.com/album/a1" in page
     assert "/select?q=https%3A//open.spotify.com/playlist/p1" in page
     assert "/select?q=https%3A//open.spotify.com/artist/r1" in page
-    # A song, an album and a playlist each have a download button, an artist
-    # can only be opened to choose from
+    # Every kind has a download button, an artist's asks first because it
+    # can be hundreds of songs
     assert page.count("@post('/client/download/')") == 1
-    assert page.count("@post('/client/download/all')") == 2
+    assert page.count("@post('/client/download/all')") == 3
+    assert page.count("if (confirm(") == 1
+    assert page.count('title="Download everything by this artist"') == 1
     assert page.count('title="Download the whole album"') == 1
     assert page.count('title="Download the whole playlist"') == 1
     assert "A &lt;b&gt;Song&lt;/b&gt;" in page
